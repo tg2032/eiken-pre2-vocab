@@ -65,6 +65,9 @@ select{background:var(--card);border:1px solid var(--line);border-radius:8px;pad
 .tag{font-size:11.5px;border-radius:6px;padding:2px 8px;border:0;background:var(--soft);color:var(--sub);flex:none;min-width:64px}
 .tag.m{background:var(--okbg);color:var(--ok)}.tag.l{color:var(--warn)}.tag.w{background:var(--ngbg);color:var(--ng)}
 .hidden{display:none!important}
+#audio{position:fixed;left:12px;right:12px;bottom:12px;max-width:560px;margin:auto;padding:10px 14px;border-radius:10px;background:var(--soft);font-size:13px;box-shadow:0 2px 8px #0003;z-index:10}
+#audio.bad{background:var(--ngbg);color:var(--ng)}
+#audio:empty{display:none}
 @media (max-width:420px){.hin h1{font-size:14px}nav button{padding:6px 8px;font-size:13px}.stats b{font-size:20px}}
 @media (hover:none){kbd,.keys{display:none}}
 </style>
@@ -79,6 +82,7 @@ select{background:var(--card);border:1px solid var(--line);border-radius:8px;pad
   </nav>
 </div></header>
 <main id="view"></main>
+<div id="audio" role="status"></div>
 
 <script>
 // [単語, 品詞, 発音記号(米), 意味, 例文, 例文の訳]
@@ -962,15 +966,41 @@ function loadVoices(){
   voices = speechSynthesis.getVoices().filter(v => /^en/i.test(v.lang)).sort((a,b) => score(b)-score(a));
   if(page === "settings") renderSettings();
 }
-function speak(text, slow){
-  if(!TTS) return;
-  speechSynthesis.cancel();
+// 読み上げの状態表示(失敗の理由が画面で分かるようにする)
+const HINT = "消音モード・音量・Bluetoothの接続を確認してください";
+let current = null, watch = 0, noticeTimer = 0;
+function notice(text, bad){
+  const n = document.getElementById("audio");
+  n.textContent = text; n.className = bad ? "bad" : "";
+  clearTimeout(noticeTimer); if(text) noticeTimer = setTimeout(() => { n.textContent = ""; }, 8000);
+}
+// report: テスト再生のときは、成功した場合も結果を表示する
+function speak(text, slow, report){
+  if(!TTS) return notice("このブラウザは読み上げに対応していません。SafariかChromeで開いてください", true);
+  // 何も読んでいないのに cancel() すると、iPhoneで次の読み上げが消えることがある
+  if(current && (speechSynthesis.speaking || speechSynthesis.pending)) speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
-  const v = voices.find(v => v.name === S.set.voice) || voices[0];
-  if(v){ u.voice = v; u.lang = v.lang; } else u.lang = "en-US";
+  // 声は選ばれたときだけ指定し、それ以外は端末の標準の声に任せる
+  const v = voices.find(v => v.name === S.set.voice);
+  if(v){ u.voice = v; u.lang = v.lang.replace("_","-"); } else u.lang = "en-US";
   u.rate = slow ? 0.55 : +S.set.rate;
+  current = u; clearTimeout(watch);
+  u.onstart = () => { if(current !== u) return; clearTimeout(watch); notice(report ? "再生を開始しました。聞こえない場合は、" + HINT : ""); };
+  u.onend = () => { if(current === u){ clearTimeout(watch); current = null; } };
+  u.onerror = e => {
+    if(current !== u || e.error === "canceled" || e.error === "interrupted") return;
+    clearTimeout(watch); current = null;
+    notice(`読み上げに失敗しました（${e.error}）。` + (e.error === "not-allowed" ? "🔊ボタンを押してください" : HINT), true);
+  };
+  watch = setTimeout(() => { if(current === u) notice("読み上げが始まりません。" + HINT, true); }, 3000);
+  if(report) notice(`再生を準備中…（英語の声 ${voices.length}件）`);
+  speechSynthesis.resume();
   speechSynthesis.speak(u);
 }
+// iPhoneは最初の読み上げがタップ操作の中でないと鳴らないため、最初のタップで無音の読み上げを行う
+if(TTS) document.addEventListener("click", () => {
+  const u = new SpeechSynthesisUtterance(" "); u.volume = 0; speechSynthesis.speak(u);
+}, {capture:true, once:true});
 
 /* ---------- 共通 ---------- */
 const view = document.getElementById("view");
@@ -979,7 +1009,7 @@ const $$ = s => [...view.querySelectorAll(s)];
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const shuffle = a => { a = a.slice(); for(let i=a.length-1;i>0;i--){ const j = Math.random()*(i+1)|0; [a[i],a[j]] = [a[j],a[i]]; } return a; };
 let page = "home", ses = null, rec = null, timer = 0;
-function stopAudio(){ clearTimeout(timer); if(TTS) speechSynthesis.cancel(); if(rec){ rec.onresult = rec.onerror = rec.onend = null; rec.abort(); rec = null; } }
+function stopAudio(){ clearTimeout(timer); clearTimeout(watch); if(TTS && current){ current = null; speechSynthesis.cancel(); } if(rec){ rec.onresult = rec.onerror = rec.onend = null; rec.abort(); rec = null; } }
 const later = (fn, ms=250) => { clearTimeout(timer); timer = setTimeout(fn, ms); };
 function go(p){
   stopAudio(); ses = null; page = p;
@@ -1285,7 +1315,7 @@ function renderList(){
 /* ---------- 設定 ---------- */
 function renderSettings(){
   view.innerHTML = `<section class="card"><h2>音声</h2>
-    <div class="set"><label for="voice">声</label><select id="voice">${voices.length ? voices.map(v => `<option ${v.name===S.set.voice?"selected":""} value="${esc(v.name)}">${esc(v.name)}（${esc(v.lang)}）</option>`).join("") : `<option value="">端末の既定の声</option>`}</select></div>
+    <div class="set"><label for="voice">声</label><select id="voice"><option value="">端末の標準の声</option>${voices.map(v => `<option ${v.name===S.set.voice?"selected":""} value="${esc(v.name)}">${esc(v.name)}（${esc(v.lang)}）</option>`).join("")}</select></div>
     <div class="set"><label for="rate">速さ <span id="rv">${(+S.set.rate).toFixed(2)}</span></label><input type="range" id="rate" min="0.6" max="1.2" step="0.05" value="${S.set.rate}"></div>
     <div class="set"><label for="auto">問題が出たら自動で読み上げる</label><input type="checkbox" id="auto" ${S.set.auto?"checked":""}></div>
     <button class="btn" id="test">🔊 テスト再生</button>
@@ -1297,7 +1327,7 @@ function renderSettings(){
   $("#voice").onchange = e => { S.set.voice = e.target.value; save(); speak("Hello! Let's study English."); };
   $("#rate").oninput = e => { S.set.rate = +e.target.value; $("#rv").textContent = S.set.rate.toFixed(2); save(); };
   $("#auto").onchange = e => { S.set.auto = e.target.checked; save(); };
-  $("#test").onclick = () => speak("Practice makes perfect.");
+  $("#test").onclick = () => speak("Practice makes perfect.", false, true);
   let armed = false;
   $("#reset").onclick = e => {
     if(!armed){ armed = true; e.target.textContent = "もう一度押すと消えます（元に戻せません）"; return; }
